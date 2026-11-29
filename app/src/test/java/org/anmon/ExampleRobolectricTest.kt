@@ -514,4 +514,116 @@ class ExampleRobolectricTest {
     assertEquals(xorForward, xorReversed)
     assertEquals(sumForward, sumReversed)
   }
+
+  @Test
+  fun `conditional sample tracks exist only when library is empty and delete wavs once real music is scanned`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    // Isolate state from previous tests
+    context.getSharedPreferences("aura_music_prefs", Context.MODE_PRIVATE).edit().clear().commit()
+    java.io.File(context.filesDir, "aura_library_cache_v1.json").delete()
+    java.io.File(context.filesDir, "sample_music").deleteRecursively()
+
+    val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined)
+    val repo = org.anmon.data.MusicRepository(context, scope)
+
+    // 1. With no real music on device or in folders, sample tracks are generated and displayed
+    kotlinx.coroutines.runBlocking {
+      repo.rescanLibrary()
+    }
+    val sampleDir = java.io.File(context.filesDir, "sample_music")
+    org.junit.Assert.assertTrue(repo.tracks.value.isNotEmpty())
+    org.junit.Assert.assertTrue(repo.tracks.value.all { it.id.startsWith("sample_") })
+    org.junit.Assert.assertTrue(sampleDir.exists() && (sampleDir.listFiles()?.isNotEmpty() == true))
+
+    // 2. Scanning a real music folder hides all sample_* tracks and deletes sample_music/ WAVs from disk
+    val realMusicDir = java.io.File(context.cacheDir, "real_user_library_folder").apply {
+      deleteRecursively()
+      mkdirs()
+    }
+    java.io.File(realMusicDir, "01 - Real Song.mp3").writeBytes(ByteArray(256))
+    kotlinx.coroutines.runBlocking {
+      repo.addIncludedFolderAndScan(android.net.Uri.fromFile(realMusicDir).toString())
+    }
+
+    org.junit.Assert.assertTrue(repo.tracks.value.any { it.title == "Real Song" })
+    org.junit.Assert.assertTrue(repo.tracks.value.none { it.id.startsWith("sample_") })
+    org.junit.Assert.assertFalse(sampleDir.exists())
+  }
+
+  @Test
+  fun `serviceSyncSignature ignores position ticks and artworkCache downsamples and deduplicates by album`() {
+    val trackA = Track(
+      id = "track_a",
+      title = "Track A",
+      artist = "Artist X",
+      album = "Album One",
+      durationMs = 200_000L,
+      uri = "file:///music/a.flac",
+      albumId = 42L
+    )
+    val trackB = Track(
+      id = "track_b",
+      title = "Track B",
+      artist = "Artist X",
+      album = "Album One",
+      durationMs = 180_000L,
+      uri = "file:///music/b.flac",
+      albumId = 42L
+    )
+
+    // ServiceSyncSignature ignores position changes and triggers only on track or play-state changes
+    val sigPos0 = org.anmon.playback.ServiceSyncSignature.from(
+      org.anmon.playback.PlaybackState(currentTrack = trackA, isPlaying = true, currentPositionMs = 1_000L)
+    )
+    val sigPos50 = org.anmon.playback.ServiceSyncSignature.from(
+      org.anmon.playback.PlaybackState(currentTrack = trackA, isPlaying = true, currentPositionMs = 50_000L)
+    )
+    val sigPaused = org.anmon.playback.ServiceSyncSignature.from(
+      org.anmon.playback.PlaybackState(currentTrack = trackA, isPlaying = false, currentPositionMs = 50_000L)
+    )
+    val sigNextTrack = org.anmon.playback.ServiceSyncSignature.from(
+      org.anmon.playback.PlaybackState(currentTrack = trackB, isPlaying = true, currentPositionMs = 0L)
+    )
+
+    assertEquals(sigPos0, sigPos50)
+    org.junit.Assert.assertNotEquals(sigPos0, sigPaused)
+    org.junit.Assert.assertNotEquals(sigPos0, sigNextTrack)
+
+    // ArtworkCache computes power-of-two downsampling and shares album keys across tracks in the same album
+    assertEquals(16, org.anmon.data.ArtworkCache.calculateInSampleSize(3000, 3000, 160))
+    assertEquals(4, org.anmon.data.ArtworkCache.calculateInSampleSize(3000, 3000, 600))
+    assertEquals(1, org.anmon.data.ArtworkCache.calculateInSampleSize(120, 120, 160))
+    assertEquals(
+      org.anmon.data.ArtworkCache.buildAlbumArtKey(trackA),
+      org.anmon.data.ArtworkCache.buildAlbumArtKey(trackB)
+    )
+
+    // Regression: calling getArtworkBitmap on real tracks without embedded cover art must populate
+    // the negative cache safely without throwing UnsupportedOperationException
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    org.anmon.data.ArtworkCache.clear()
+    val realTrackMissingArt = Track(
+      id = "media_999",
+      title = "No Cover Song",
+      artist = "Artist Missing Art",
+      album = "No Cover Album",
+      durationMs = 150_000L,
+      uri = "file:///nonexistent/no_cover.mp3",
+      hasEmbeddedArtwork = true,
+      albumId = 0L
+    )
+    val wavTrack = realTrackMissingArt.copy(id = "media_1000", uri = "file:///nonexistent/track.wav", mimeType = "audio/wav")
+    kotlinx.coroutines.runBlocking {
+      org.junit.Assert.assertNull(
+        org.anmon.data.ArtworkCache.getArtworkBitmap(context, realTrackMissingArt, org.anmon.data.ArtworkCache.SizeBucket.THUMB)
+      )
+      // Second lookup hits negative cache directly
+      org.junit.Assert.assertNull(
+        org.anmon.data.ArtworkCache.getArtworkBitmap(context, realTrackMissingArt, org.anmon.data.ArtworkCache.SizeBucket.THUMB)
+      )
+      org.junit.Assert.assertNull(
+        org.anmon.data.ArtworkCache.getArtworkBitmap(context, wavTrack, org.anmon.data.ArtworkCache.SizeBucket.LARGE)
+      )
+    }
+  }
 }

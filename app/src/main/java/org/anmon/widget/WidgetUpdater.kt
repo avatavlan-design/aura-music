@@ -6,62 +6,75 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.Canvas
-import android.graphics.Paint
-import android.graphics.RectF
 import android.widget.RemoteViews
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import org.anmon.MainActivity
 import org.anmon.R
 import org.anmon.data.ArtworkCache
+import org.anmon.data.ProceduralArtworkRenderer
 import org.anmon.model.Track
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlin.math.absoluteValue
 
+/**
+ * Synchronizes all placed Aura Music home-screen widgets (Large 4x2, Medium 4x1, Small 2x1, Tiny 1x1).
+ *
+ * **Battery & RAM Optimization**:
+ * - Early-exits with zero coroutine or bitmap allocations if no Aura Music widgets are currently
+ *   placed on the user's launcher.
+ * - Uses a single shared IO coroutine scope and caches the last rounded widget thumbnail per track.
+ * - Decodes compact [ArtworkCache.SizeBucket.THUMB] artwork instead of full-resolution covers.
+ */
 object WidgetUpdater {
     const val ACTION_PLAY_PAUSE = "org.anmon.auramusic.ACTION_PLAY_PAUSE"
     const val ACTION_PREV = "org.anmon.auramusic.ACTION_PREV"
     const val ACTION_NEXT = "org.anmon.auramusic.ACTION_NEXT"
 
+    private val ioScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+
+    @Volatile
+    private var cachedWidgetTrackId: String? = null
+    @Volatile
+    private var cachedWidgetBitmap: Bitmap? = null
+
     fun updateAllWidgets(context: Context, track: Track?, isPlaying: Boolean) {
-        val appWidgetManager = AppWidgetManager.getInstance(context)
+        val appContext = context.applicationContext
+        val appWidgetManager = try {
+            AppWidgetManager.getInstance(appContext)
+        } catch (_: Throwable) {
+            null
+        } ?: return
 
-        CoroutineScope(Dispatchers.IO).launch {
-            val artBitmap = getArtworkBitmap(context, track)
+        val largeIds = try { appWidgetManager.getAppWidgetIds(ComponentName(appContext, AuraMusicLargeWidget::class.java)) } catch (_: Throwable) { IntArray(0) }
+        val mediumIds = try { appWidgetManager.getAppWidgetIds(ComponentName(appContext, AuraMusicMediumWidget::class.java)) } catch (_: Throwable) { IntArray(0) }
+        val smallIds = try { appWidgetManager.getAppWidgetIds(ComponentName(appContext, AuraMusicSmallWidget::class.java)) } catch (_: Throwable) { IntArray(0) }
+        val tinyIds = try { appWidgetManager.getAppWidgetIds(ComponentName(appContext, AuraMusicTinyWidget::class.java)) } catch (_: Throwable) { IntArray(0) }
 
-            // Update Large Widget (4x2)
-            val largeComponent = ComponentName(context, AuraMusicLargeWidget::class.java)
-            val largeIds = appWidgetManager.getAppWidgetIds(largeComponent)
-            if (largeIds.isNotEmpty()) {
-                val views = buildLargeViews(context, track, isPlaying, artBitmap)
-                appWidgetManager.updateAppWidget(largeIds, views)
-            }
+        // Early exit with 0 allocations if the user has no Aura Music widgets placed
+        if (largeIds.isEmpty() && mediumIds.isEmpty() && smallIds.isEmpty() && tinyIds.isEmpty()) {
+            return
+        }
 
-            // Update Medium Widget (4x1 and 3x1)
-            val mediumComponent = ComponentName(context, AuraMusicMediumWidget::class.java)
-            val mediumIds = appWidgetManager.getAppWidgetIds(mediumComponent)
-            if (mediumIds.isNotEmpty()) {
-                val views = buildMediumViews(context, track, isPlaying, artBitmap)
-                appWidgetManager.updateAppWidget(mediumIds, views)
-            }
+        val needsArtwork = largeIds.isNotEmpty() || mediumIds.isNotEmpty() || smallIds.isNotEmpty()
 
-            // Update Small Widget (2x1)
-            val smallComponent = ComponentName(context, AuraMusicSmallWidget::class.java)
-            val smallIds = appWidgetManager.getAppWidgetIds(smallComponent)
-            if (smallIds.isNotEmpty()) {
-                val views = buildSmallViews(context, isPlaying, artBitmap)
-                appWidgetManager.updateAppWidget(smallIds, views)
-            }
+        ioScope.launch {
+            try {
+                val artBitmap = if (needsArtwork) getArtworkBitmap(appContext, track) else null
 
-            // Update Tiny Widget (1x1)
-            val tinyComponent = ComponentName(context, AuraMusicTinyWidget::class.java)
-            val tinyIds = appWidgetManager.getAppWidgetIds(tinyComponent)
-            if (tinyIds.isNotEmpty()) {
-                val views = buildTinyViews(context, isPlaying)
-                appWidgetManager.updateAppWidget(tinyIds, views)
-            }
+                if (largeIds.isNotEmpty()) {
+                    appWidgetManager.updateAppWidget(largeIds, buildLargeViews(appContext, track, isPlaying, artBitmap))
+                }
+                if (mediumIds.isNotEmpty()) {
+                    appWidgetManager.updateAppWidget(mediumIds, buildMediumViews(appContext, track, isPlaying, artBitmap))
+                }
+                if (smallIds.isNotEmpty()) {
+                    appWidgetManager.updateAppWidget(smallIds, buildSmallViews(appContext, isPlaying, artBitmap))
+                }
+                if (tinyIds.isNotEmpty()) {
+                    appWidgetManager.updateAppWidget(tinyIds, buildTinyViews(appContext, isPlaying))
+                }
+            } catch (_: Throwable) {}
         }
     }
 
@@ -72,7 +85,6 @@ object WidgetUpdater {
         artBitmap: Bitmap?
     ): RemoteViews {
         val views = RemoteViews(context.packageName, R.layout.widget_large)
-
         views.setTextViewText(R.id.widget_title, track?.title ?: "No Track Playing")
         views.setTextViewText(R.id.widget_artist, track?.artist ?: "Aura Music")
         views.setTextViewText(R.id.widget_genre, track?.genre ?: "Offline Hi-Fi")
@@ -86,12 +98,10 @@ object WidgetUpdater {
         val playPauseRes = if (isPlaying) R.drawable.ic_widget_pause else R.drawable.ic_widget_play
         views.setImageViewResource(R.id.widget_btn_play_pause, playPauseRes)
 
-        // Set PendingIntents
         views.setOnClickPendingIntent(R.id.widget_btn_play_pause, getActionPendingIntent(context, ACTION_PLAY_PAUSE, 101))
         views.setOnClickPendingIntent(R.id.widget_btn_prev, getActionPendingIntent(context, ACTION_PREV, 102))
         views.setOnClickPendingIntent(R.id.widget_btn_next, getActionPendingIntent(context, ACTION_NEXT, 103))
         views.setOnClickPendingIntent(R.id.widget_large_root, getLaunchAppPendingIntent(context))
-
         return views
     }
 
@@ -102,7 +112,6 @@ object WidgetUpdater {
         artBitmap: Bitmap?
     ): RemoteViews {
         val views = RemoteViews(context.packageName, R.layout.widget_medium)
-
         views.setTextViewText(R.id.widget_title, track?.title ?: "No Track Playing")
         views.setTextViewText(R.id.widget_artist, track?.artist ?: "Aura Music")
 
@@ -119,7 +128,6 @@ object WidgetUpdater {
         views.setOnClickPendingIntent(R.id.widget_btn_prev, getActionPendingIntent(context, ACTION_PREV, 202))
         views.setOnClickPendingIntent(R.id.widget_btn_next, getActionPendingIntent(context, ACTION_NEXT, 203))
         views.setOnClickPendingIntent(R.id.widget_medium_root, getLaunchAppPendingIntent(context))
-
         return views
     }
 
@@ -129,7 +137,6 @@ object WidgetUpdater {
         artBitmap: Bitmap?
     ): RemoteViews {
         val views = RemoteViews(context.packageName, R.layout.widget_small)
-
         if (artBitmap != null) {
             views.setImageViewBitmap(R.id.widget_album_art, artBitmap)
         } else {
@@ -141,21 +148,14 @@ object WidgetUpdater {
 
         views.setOnClickPendingIntent(R.id.widget_btn_play_pause, getActionPendingIntent(context, ACTION_PLAY_PAUSE, 301))
         views.setOnClickPendingIntent(R.id.widget_small_root, getLaunchAppPendingIntent(context))
-
         return views
     }
 
-    private fun buildTinyViews(
-        context: Context,
-        isPlaying: Boolean
-    ): RemoteViews {
+    private fun buildTinyViews(context: Context, isPlaying: Boolean): RemoteViews {
         val views = RemoteViews(context.packageName, R.layout.widget_tiny)
-
         val playPauseRes = if (isPlaying) R.drawable.ic_widget_pause else R.drawable.ic_widget_play
         views.setImageViewResource(R.id.widget_btn_play_pause, playPauseRes)
-
         views.setOnClickPendingIntent(R.id.widget_btn_play_pause, getActionPendingIntent(context, ACTION_PLAY_PAUSE, 401))
-
         return views
     }
 
@@ -185,64 +185,21 @@ object WidgetUpdater {
 
     private suspend fun getArtworkBitmap(context: Context, track: Track?): Bitmap? {
         if (track == null) return null
-        val bytes = ArtworkCache.getArtworkBytes(context, track)
-        return if (bytes != null && bytes.isNotEmpty()) {
+        if (cachedWidgetTrackId == track.id && cachedWidgetBitmap != null) {
+            return cachedWidgetBitmap
+        }
+        val decoded = ArtworkCache.getArtworkBitmap(context, track, ArtworkCache.SizeBucket.THUMB)
+        val resolved = if (decoded != null) {
             try {
-                val raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                getRoundedCornerBitmap(raw, 24f)
+                ProceduralArtworkRenderer.createRoundedBitmap(decoded, cornerRadiusPx = 24f)
             } catch (_: Exception) {
-                null
+                decoded
             }
         } else {
-            createProceduralBitmap(track)
+            ProceduralArtworkRenderer.createProceduralBitmap(track, sizePx = 160, cornerRadiusPx = 24f)
         }
-    }
-
-    private fun createProceduralBitmap(track: Track): Bitmap {
-        val size = 160
-        val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(bitmap)
-
-        val seed = (track.album.hashCode() + track.title.hashCode()).absoluteValue
-        val colors = intArrayOf(
-            android.graphics.Color.rgb(139, 92, 246), // Violet
-            android.graphics.Color.rgb(99, 102, 241), // Indigo
-            android.graphics.Color.rgb(6, 182, 212)   // Cyan
-        )
-        val baseColor = colors[seed % colors.size]
-
-        val paint = Paint().apply {
-            isAntiAlias = true
-            color = baseColor
-        }
-        canvas.drawRoundRect(RectF(0f, 0f, size.toFloat(), size.toFloat()), 24f, 24f, paint)
-
-        // Draw initial letter
-        val textPaint = Paint().apply {
-            isAntiAlias = true
-            color = android.graphics.Color.WHITE
-            textSize = 64f
-            textAlign = Paint.Align.CENTER
-            typeface = android.graphics.Typeface.DEFAULT_BOLD
-        }
-        val letter = track.title.take(1).uppercase()
-        val yPos = (canvas.height / 2f - (textPaint.descent() + textPaint.ascent()) / 2f)
-        canvas.drawText(letter, canvas.width / 2f, yPos, textPaint)
-
-        return bitmap
-    }
-
-    private fun getRoundedCornerBitmap(bitmap: Bitmap, cornerRadius: Float): Bitmap {
-        val output = Bitmap.createBitmap(bitmap.width, bitmap.height, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(output)
-        val paint = Paint().apply {
-            isAntiAlias = true
-            color = -0x1
-        }
-        val rect = RectF(0f, 0f, bitmap.width.toFloat(), bitmap.height.toFloat())
-        canvas.drawRoundRect(rect, cornerRadius, cornerRadius, paint)
-        paint.xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.SRC_IN)
-        canvas.drawBitmap(bitmap, 0f, 0f, paint)
-        return output
+        cachedWidgetTrackId = track.id
+        cachedWidgetBitmap = resolved
+        return resolved
     }
 }

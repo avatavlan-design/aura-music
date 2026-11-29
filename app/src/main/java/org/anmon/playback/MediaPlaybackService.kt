@@ -13,7 +13,6 @@ import android.support.v4.media.session.PlaybackStateCompat
 import android.util.Log
 import androidx.core.app.ServiceCompat
 import androidx.media.session.MediaButtonReceiver
-import org.anmon.widget.WidgetUpdater
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -21,12 +20,47 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.anmon.widget.WidgetUpdater
 
+/**
+ * Pure state-transition gate used by [MediaPlaybackService] to prevent redundant Binder IPC
+ * (foreground notification rebuilds, MediaSession metadata updates, and widget redraws) when
+ * only playback progress has changed.
+ */
+internal data class ServiceSyncSignature(
+    val trackId: String?,
+    val isPlaying: Boolean
+) {
+    companion object {
+        fun from(state: PlaybackState): ServiceSyncSignature {
+            return ServiceSyncSignature(
+                trackId = state.currentTrack?.id,
+                isPlaying = state.isPlaying
+            )
+        }
+    }
+}
+
+/**
+ * Foreground media playback service hosting Aura Music's [MediaSessionCompat] and persistent
+ * lock-screen/notification controls.
+ *
+ * **Battery Optimization**:
+ * - Observes structural [PlaybackState] (which never ticks at 250ms) and additionally gates
+ *   foreground notification, `MediaMetadataCompat`, and widget updates behind [ServiceSyncSignature]
+ *   so updates fire ONLY when the track or play/pause state actually changes.
+ * - Sets `PlaybackStateCompat` with playback speed `1f` when playing so Android natively
+ *   interpolates lock-screen scrubber progress without periodic IPC polling.
+ */
 class MediaPlaybackService : Service() {
     private val TAG = "MediaPlaybackService"
     private var mediaSession: MediaSessionCompat? = null
     private val serviceScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private var isForegroundService: Boolean = false
+
+    private var lastNotificationSignature: ServiceSyncSignature? = null
+    private var lastMetadataKey: Pair<String?, Long>? = null
+    private var lastSessionPlaybackKey: Triple<String?, Boolean, Long>? = null
 
     companion object {
         @Volatile
@@ -44,40 +78,33 @@ class MediaPlaybackService : Service() {
 
         val session = MediaSessionCompat(this, "AuraMusicMediaSession").apply {
             setCallback(object : MediaSessionCompat.Callback() {
-                override fun onPlay() {
-                    playbackManager.resumePlayback()
-                }
-
-                override fun onPause() {
-                    playbackManager.onExternalPauseRequest()
-                }
-
-                override fun onSkipToNext() {
-                    playbackManager.skipToNext()
-                }
-
-                override fun onSkipToPrevious() {
-                    playbackManager.skipToPrevious()
-                }
-
-                override fun onSeekTo(pos: Long) {
-                    playbackManager.seekTo(pos)
-                }
-
-                override fun onStop() {
-                    playbackManager.onExternalPauseRequest()
-                }
+                override fun onPlay() = playbackManager.resumePlayback()
+                override fun onPause() = playbackManager.onExternalPauseRequest()
+                override fun onSkipToNext() = playbackManager.skipToNext()
+                override fun onSkipToPrevious() = playbackManager.skipToPrevious()
+                override fun onSeekTo(pos: Long) = playbackManager.seekTo(pos)
+                override fun onStop() = playbackManager.onExternalPauseRequest()
             })
             isActive = true
         }
         mediaSession = session
         currentSessionToken = session.sessionToken
 
-        // Observe playback state sequentially on Main thread; collectLatest cancels any stale artwork loads
+        // Observe structural playback state; collectLatest cancels stale artwork loads on fast skips
         serviceScope.launch {
             playbackManager.playbackState.collectLatest { state ->
-                updateMediaSessionState(state)
-                updateForegroundStateSuspend(state)
+                try {
+                    updateMediaSessionState(state)
+                    val sig = ServiceSyncSignature.from(state)
+                    if (sig != lastNotificationSignature) {
+                        lastNotificationSignature = sig
+                        updateForegroundStateSuspend(state)
+                    }
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Error synchronizing MediaPlaybackService state", t)
+                }
             }
         }
     }
@@ -98,7 +125,7 @@ class MediaPlaybackService : Service() {
         val state = playbackManager.playbackState.value
         updateMediaSessionState(state)
 
-        // Ensure Android 12+ strict foreground start timing is immediately satisfied on onStartCommand
+        // Satisfy Android 12+ strict foreground-service start deadline immediately when active
         val track = state.currentTrack
         if (track != null && (state.isPlaying || isForegroundService || playbackManager.isWaitingToAutoResume)) {
             val fastBitmap = MediaNotificationManager.getCachedArtworkBitmap(track)
@@ -115,43 +142,53 @@ class MediaPlaybackService : Service() {
         return START_STICKY
     }
 
+    // === MediaSession Synchronization ===
+
     private fun updateMediaSessionState(state: PlaybackState) {
         val session = mediaSession ?: return
-        val pbState = if (state.isPlaying) {
-            PlaybackStateCompat.STATE_PLAYING
-        } else if (state.currentTrack != null) {
-            PlaybackStateCompat.STATE_PAUSED
-        } else {
-            PlaybackStateCompat.STATE_NONE
+        val sessionKey = Triple(state.currentTrack?.id, state.isPlaying, state.currentPositionMs)
+        if (sessionKey != lastSessionPlaybackKey) {
+            lastSessionPlaybackKey = sessionKey
+
+            val pbState = when {
+                state.isPlaying -> PlaybackStateCompat.STATE_PLAYING
+                state.currentTrack != null -> PlaybackStateCompat.STATE_PAUSED
+                else -> PlaybackStateCompat.STATE_NONE
+            }
+
+            val actions = PlaybackStateCompat.ACTION_PLAY or
+                PlaybackStateCompat.ACTION_PAUSE or
+                PlaybackStateCompat.ACTION_PLAY_PAUSE or
+                PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
+                PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS or
+                PlaybackStateCompat.ACTION_SEEK_TO
+
+            session.setPlaybackState(
+                PlaybackStateCompat.Builder()
+                    .setState(pbState, state.currentPositionMs, if (state.isPlaying) 1f else 0f)
+                    .setActions(actions)
+                    .build()
+            )
         }
 
-        val actions = PlaybackStateCompat.ACTION_PLAY or
-            PlaybackStateCompat.ACTION_PAUSE or
-            PlaybackStateCompat.ACTION_PLAY_PAUSE or
-            PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
-            PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS or
-            PlaybackStateCompat.ACTION_SEEK_TO
-
-        session.setPlaybackState(
-            PlaybackStateCompat.Builder()
-                .setState(pbState, state.currentPositionMs, if (state.isPlaying) 1f else 0f)
-                .setActions(actions)
-                .build()
-        )
-
         val track = state.currentTrack
-        if (track != null) {
+        val resolvedDuration = if (track != null) state.durationMs.coerceAtLeast(track.durationMs) else 0L
+        val metadataKey = track?.id to resolvedDuration
+        if (track != null && metadataKey != lastMetadataKey) {
+            lastMetadataKey = metadataKey
             session.setMetadata(
                 MediaMetadataCompat.Builder()
                     .putString(MediaMetadataCompat.METADATA_KEY_MEDIA_ID, track.id)
                     .putString(MediaMetadataCompat.METADATA_KEY_TITLE, track.title)
                     .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, track.artist)
                     .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, track.album)
-                    .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, state.durationMs.coerceAtLeast(track.durationMs))
+                    .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, resolvedDuration)
                     .build()
             )
         }
     }
+
+    // === Foreground Notification & Widget Synchronization ===
 
     private suspend fun updateForegroundStateSuspend(state: PlaybackState) {
         val track = state.currentTrack
@@ -169,47 +206,29 @@ class MediaPlaybackService : Service() {
             return
         }
 
-        // Sync home screen widgets immediately
         WidgetUpdater.updateAllWidgets(this, track, state.isPlaying)
 
         val shouldKeepInForeground = state.isPlaying || isForegroundService || playbackManager.isWaitingToAutoResume
 
-        // Fast path: if artwork for this track is already cached in memory, update immediately without IO
+        // Fast path: reuse resident artwork without IO
         val cachedBitmap = MediaNotificationManager.getCachedArtworkBitmap(track)
         if (cachedBitmap != null) {
-            val notification = MediaNotificationManager.buildNotification(
-                this,
-                track,
-                state.isPlaying,
-                cachedBitmap
-            )
+            val notification = MediaNotificationManager.buildNotification(this, track, state.isPlaying, cachedBitmap)
             postOrPromoteNotification(notification, shouldKeepInForeground)
             return
         }
 
-        // Slow path (new track): satisfy foreground requirement immediately with procedural art first
+        // Slow path: promote immediately with procedural art, then load embedded cover off main thread
         if (shouldKeepInForeground && !isForegroundService) {
             val quickBitmap = MediaNotificationManager.createProceduralBitmap(track)
-            val quickNotification = MediaNotificationManager.buildNotification(
-                this,
-                track,
-                state.isPlaying,
-                quickBitmap
-            )
+            val quickNotification = MediaNotificationManager.buildNotification(this, track, state.isPlaying, quickBitmap)
             promoteToForeground(quickNotification)
         }
 
-        // Decode embedded ID3 artwork on IO; cancelled automatically by collectLatest if state changes
         val resolvedBitmap = withContext(Dispatchers.IO) {
             MediaNotificationManager.getArtworkBitmap(this@MediaPlaybackService, track)
         }
-
-        val finalNotification = MediaNotificationManager.buildNotification(
-            this,
-            track,
-            state.isPlaying,
-            resolvedBitmap
-        )
+        val finalNotification = MediaNotificationManager.buildNotification(this, track, state.isPlaying, resolvedBitmap)
         postOrPromoteNotification(finalNotification, shouldKeepInForeground)
     }
 
@@ -250,7 +269,7 @@ class MediaPlaybackService : Service() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         val manager = PlaybackManagerProvider.get(this)
-        manager.savePlaybackSession()
+        manager.savePlaybackSession(asyncQueueWrite = false)
         if (!manager.playbackState.value.isPlaying && !manager.isWaitingToAutoResume) {
             if (isForegroundService) {
                 try {
@@ -268,7 +287,7 @@ class MediaPlaybackService : Service() {
         isServiceRunning = false
         isForegroundService = false
         try {
-            PlaybackManagerProvider.get(this).savePlaybackSession()
+            PlaybackManagerProvider.get(this).savePlaybackSession(asyncQueueWrite = false)
         } catch (_: Exception) {}
         currentSessionToken = null
         try {

@@ -131,6 +131,7 @@ fun MainScreen(viewModel: MainViewModel = viewModel()) {
                 if (playbackState.currentTrack != null) {
                     PersistentMiniPlayer(
                         playbackState = playbackState,
+                        positionMsFlow = viewModel.playbackPositionMs,
                         onExpandClick = { viewModel.setNowPlayingExpanded(true) },
                         onPlayPauseClick = { viewModel.playbackManager.playPause() },
                         onNextClick = { viewModel.playbackManager.skipToNext() }
@@ -260,6 +261,7 @@ fun MainScreen(viewModel: MainViewModel = viewModel()) {
             // Fullscreen Now Playing Modal Sheet
             NowPlayingModalSheet(
                 playbackState = playbackState,
+                positionMsFlow = viewModel.playbackPositionMs,
                 visible = isNowPlayingExpanded,
                 onDismiss = { viewModel.setNowPlayingExpanded(false) },
                 onPlayPause = { viewModel.playbackManager.playPause() },

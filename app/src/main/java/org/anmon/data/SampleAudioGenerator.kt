@@ -11,14 +11,42 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.sin
 
+/**
+ * Generates four built-in synth WAV tracks (and a matching M3U playlist) inside
+ * `filesDir/sample_music` exclusively when the user's device and selected folders contain
+ * zero real audio files.
+ *
+ * Once real music is discovered, [deleteSampleTracksIfPresent] deletes the ~9.2 MB of
+ * uncompressed PCM WAV files to reclaim internal storage.
+ */
 object SampleAudioGenerator {
     private const val TAG = "SampleAudioGenerator"
+    private const val SAMPLE_DIR_NAME = "sample_music"
     private const val SAMPLE_RATE = 44100
     private const val CHANNELS = 2
     private const val BITS_PER_SAMPLE = 16
 
+    /**
+     * Deletes generated built-in sample WAV files and sample M3U playlist from internal storage
+     * once real user music is available. Safe to call repeatedly.
+     */
+    fun deleteSampleTracksIfPresent(context: Context): Boolean {
+        val sampleDir = File(context.filesDir, SAMPLE_DIR_NAME)
+        if (!sampleDir.exists()) return false
+        return try {
+            sampleDir.deleteRecursively()
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed cleaning up sample_music directory", e)
+            false
+        }
+    }
+
+    /**
+     * Ensures the four built-in demo WAV tracks exist on disk and returns their [Track] models.
+     * Intended only as a zero-state fallback when no real user music is found.
+     */
     suspend fun ensureSampleTracks(context: Context): List<Track> = withContext(Dispatchers.IO) {
-        val sampleDir = File(context.filesDir, "sample_music").apply { mkdirs() }
+        val sampleDir = File(context.filesDir, SAMPLE_DIR_NAME).apply { mkdirs() }
 
         val trackConfigs = listOf(
             SampleTrackDef(

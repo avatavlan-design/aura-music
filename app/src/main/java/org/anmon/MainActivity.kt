@@ -71,14 +71,26 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        try {
+            org.anmon.playback.PlaybackManagerProvider.get(this).setUiForegrounded(true)
+        } catch (_: Exception) {}
+    }
+
     override fun onResume() {
         super.onResume()
-        org.anmon.playback.PlaybackManagerProvider.get(this)
+        try {
+            org.anmon.playback.PlaybackManagerProvider.get(this).setUiForegrounded(true)
+        } catch (_: Exception) {}
     }
 
     override fun onStop() {
         try {
-            org.anmon.playback.PlaybackManagerProvider.get(this).savePlaybackSession()
+            val playbackManager = org.anmon.playback.PlaybackManagerProvider.get(this)
+            playbackManager.setUiForegrounded(false)
+            playbackManager.savePlaybackSession(asyncQueueWrite = false)
+            playbackManager.listeningStatsManager.flushToDisk()
         } catch (_: Exception) {}
         try {
             org.anmon.data.MusicRepositoryProvider.get(this).flushCacheNow()

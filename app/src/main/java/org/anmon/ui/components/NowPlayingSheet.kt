@@ -53,6 +53,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -66,17 +67,23 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.flow.StateFlow
 import org.anmon.model.RepeatMode
 import org.anmon.playback.PlaybackState
 
+/**
+ * Fullscreen Now Playing modal featuring the 60fps spinning vinyl platter (active only while
+ * expanded and playing), audio codec/bitrate pill, isolated scrubber, transport controls,
+ * and interactive Up Next queue sheet.
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun NowPlayingModalSheet(
     playbackState: PlaybackState,
+    positionMsFlow: StateFlow<Long>,
     visible: Boolean,
     onDismiss: () -> Unit,
     onPlayPause: () -> Unit,
@@ -259,50 +266,12 @@ fun NowPlayingModalSheet(
 
                 Spacer(modifier = Modifier.height(16.dp))
 
-                // Interactive Progress Bar
-                var isDragging by remember { mutableStateOf(false) }
-                var dragProgress by remember { mutableFloatStateOf(0f) }
-
-                val currentSliderValue = if (isDragging) dragProgress else playbackState.progress
-
-                Slider(
-                    value = currentSliderValue,
-                    onValueChange = {
-                        isDragging = true
-                        dragProgress = it
-                    },
-                    onValueChangeFinished = {
-                        isDragging = false
-                        val targetMs = (dragProgress * playbackState.durationMs).toLong()
-                        onSeek(targetMs)
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("playback_slider"),
-                    colors = SliderDefaults.colors(
-                        thumbColor = MaterialTheme.colorScheme.primary,
-                        activeTrackColor = MaterialTheme.colorScheme.primary,
-                        inactiveTrackColor = MaterialTheme.colorScheme.surfaceVariant
-                    )
+                // Isolated Interactive Progress Bar & Timestamps
+                NowPlayingScrubber(
+                    positionMsFlow = positionMsFlow,
+                    durationMs = playbackState.durationMs,
+                    onSeek = onSeek
                 )
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    val currentSec = (if (isDragging) (dragProgress * playbackState.durationMs).toLong() else playbackState.currentPositionMs) / 1000
-                    val totalSec = playbackState.durationMs / 1000
-                    Text(
-                        text = "%d:%02d".format(currentSec / 60, currentSec % 60),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Text(
-                        text = "%d:%02d".format(totalSec / 60, totalSec % 60),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
 
                 Spacer(modifier = Modifier.height(16.dp))
 
@@ -550,5 +519,60 @@ fun NowPlayingModalSheet(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun NowPlayingScrubber(
+    positionMsFlow: StateFlow<Long>,
+    durationMs: Long,
+    onSeek: (Long) -> Unit
+) {
+    val currentPositionMs by positionMsFlow.collectAsState()
+    var isDragging by remember { mutableStateOf(false) }
+    var dragProgress by remember { mutableFloatStateOf(0f) }
+
+    val liveProgress = if (durationMs > 0L) {
+        (currentPositionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+    } else 0f
+    val currentSliderValue = if (isDragging) dragProgress else liveProgress
+
+    Slider(
+        value = currentSliderValue,
+        onValueChange = {
+            isDragging = true
+            dragProgress = it
+        },
+        onValueChangeFinished = {
+            isDragging = false
+            val targetMs = (dragProgress * durationMs).toLong()
+            onSeek(targetMs)
+        },
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("playback_slider"),
+        colors = SliderDefaults.colors(
+            thumbColor = MaterialTheme.colorScheme.primary,
+            activeTrackColor = MaterialTheme.colorScheme.primary,
+            inactiveTrackColor = MaterialTheme.colorScheme.surfaceVariant
+        )
+    )
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        val currentSec = (if (isDragging) (dragProgress * durationMs).toLong() else currentPositionMs) / 1000
+        val totalSec = durationMs / 1000
+        Text(
+            text = "%d:%02d".format(currentSec / 60, currentSec % 60),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Text(
+            text = "%d:%02d".format(totalSec / 60, totalSec % 60),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
     }
 }

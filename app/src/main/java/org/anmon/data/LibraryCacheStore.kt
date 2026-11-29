@@ -9,6 +9,10 @@ import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
+/**
+ * Extracted ID3/Vorbis tag fields persisted per file URI so SAF folders do not need
+ * repeated `MediaMetadataRetriever` IPC calls across app launches.
+ */
 internal data class CachedTagMetadata(
     val title: String?,
     val artist: String?,
@@ -20,6 +24,9 @@ internal data class CachedTagMetadata(
     val mimeType: String?
 )
 
+/**
+ * Snapshot of the scanned library written atomically to disk.
+ */
 internal data class PersistedLibrarySnapshot(
     val fingerprint: String,
     val tagsComplete: Boolean,
@@ -28,17 +35,26 @@ internal data class PersistedLibrarySnapshot(
     val m3uPlaylists: List<Playlist>
 )
 
+/**
+ * Atomic JSON persistence layer for the scanned music library and extracted tag cache.
+ *
+ * Writes use a temp-file + atomic rename strategy so abrupt process kills during scanning
+ * never leave half-written or corrupted JSON files on disk.
+ */
 internal class LibraryCacheStore(context: Context) {
     private val filesDir: File = context.filesDir
     private val libraryCacheFile = File(filesDir, "aura_library_cache_v1.json")
     private val tagCacheFile = File(filesDir, "aura_tag_cache_v1.json")
     private val cacheLock = Any()
 
+    // === Library Snapshot Persistence ===
+
     fun loadLibraryCache(favorites: Set<String>): PersistedLibrarySnapshot? = synchronized(cacheLock) {
         try {
             if (!libraryCacheFile.exists()) return null
             val rawJson = libraryCacheFile.readText()
             if (rawJson.isBlank()) return null
+
             val root = JSONObject(rawJson)
             val fingerprint = root.optString("fingerprint", "")
             val tagsComplete = root.optBoolean("tagsComplete", true)
@@ -50,41 +66,7 @@ internal class LibraryCacheStore(context: Context) {
                 if (uri.isNotBlank()) includedFolders.add(uri)
             }
 
-            val tracksArray = root.optJSONArray("tracks") ?: JSONArray()
-            val tracks = ArrayList<Track>(tracksArray.length())
-            for (i in 0 until tracksArray.length()) {
-                val obj = tracksArray.optJSONObject(i) ?: continue
-                val id = obj.optString("id", "")
-                val uri = obj.optString("uri", "")
-                if (id.isBlank() || uri.isBlank()) continue
-                val artist = obj.optString("artist", "Unknown Artist")
-                val albumIdRaw = obj.optLong("albumId", -1L)
-                val filePathRaw = if (obj.isNull("filePath")) null else obj.optString("filePath", "").takeIf { it.isNotBlank() }
-
-                tracks.add(
-                    Track(
-                        id = id,
-                        title = obj.optString("title", "Unknown Track"),
-                        artist = artist,
-                        album = obj.optString("album", "Unknown Album"),
-                        albumArtist = obj.optString("albumArtist", artist),
-                        genre = obj.optString("genre", "General"),
-                        trackNumber = obj.optInt("trackNumber", 1),
-                        discNumber = obj.optInt("discNumber", 1),
-                        durationMs = obj.optLong("durationMs", 0L),
-                        uri = uri,
-                        filePath = filePathRaw,
-                        mimeType = obj.optString("mimeType", "audio/mpeg"),
-                        bitrateKbps = obj.optInt("bitrateKbps", 320),
-                        sampleRateHz = obj.optInt("sampleRateHz", 44100),
-                        dateAdded = obj.optLong("dateAdded", 0L),
-                        folderPath = obj.optString("folderPath", "Default"),
-                        hasEmbeddedArtwork = obj.optBoolean("hasEmbeddedArtwork", false),
-                        albumId = if (albumIdRaw >= 0L) albumIdRaw else null,
-                        isFavorite = favorites.contains(id)
-                    )
-                )
-            }
+            val tracks = TrackJsonCodec.fromJsonArray(root.optJSONArray("tracks"), favorites)
 
             val m3uArray = root.optJSONArray("m3uPlaylists") ?: JSONArray()
             val m3uPlaylists = ArrayList<Playlist>(m3uArray.length())
@@ -101,7 +83,6 @@ internal class LibraryCacheStore(context: Context) {
                         name = obj.optString("name"),
                         trackIds = trackIds,
                         createdDate = obj.optLong("createdDate", System.currentTimeMillis()),
-                        isSystemFavorites = false,
                         isM3u = true,
                         filePath = if (obj.isNull("filePath")) null else obj.optString("filePath", "").takeIf { it.isNotBlank() }
                     )
@@ -139,32 +120,7 @@ internal class LibraryCacheStore(context: Context) {
                 foldersArray.put(uri)
             }
             root.put("includedFolders", foldersArray)
-
-            val tracksArray = JSONArray()
-            for (t in tracks) {
-                val obj = JSONObject().apply {
-                    put("id", t.id)
-                    put("title", t.title)
-                    put("artist", t.artist)
-                    put("album", t.album)
-                    put("albumArtist", t.albumArtist)
-                    put("genre", t.genre)
-                    put("trackNumber", t.trackNumber)
-                    put("discNumber", t.discNumber)
-                    put("durationMs", t.durationMs)
-                    put("uri", t.uri)
-                    if (t.filePath != null) put("filePath", t.filePath) else put("filePath", JSONObject.NULL)
-                    put("mimeType", t.mimeType)
-                    put("bitrateKbps", t.bitrateKbps)
-                    put("sampleRateHz", t.sampleRateHz)
-                    put("dateAdded", t.dateAdded)
-                    put("folderPath", t.folderPath)
-                    put("hasEmbeddedArtwork", t.hasEmbeddedArtwork)
-                    put("albumId", t.albumId ?: -1L)
-                }
-                tracksArray.put(obj)
-            }
-            root.put("tracks", tracksArray)
+            root.put("tracks", TrackJsonCodec.toJsonArray(tracks, includeFavorite = false))
 
             val m3uArray = JSONArray()
             for (pl in m3uPlaylists) {
@@ -186,6 +142,8 @@ internal class LibraryCacheStore(context: Context) {
             Log.w(TAG, "Failed writing library cache file", t)
         }
     }
+
+    // === Extracted Tag Cache Persistence ===
 
     fun loadTagCache(targetMap: ConcurrentHashMap<String, CachedTagMetadata>): Unit = synchronized(cacheLock) {
         try {

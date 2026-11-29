@@ -2,13 +2,11 @@ package org.anmon.ui.components
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -26,21 +24,32 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.flow.StateFlow
 import org.anmon.playback.PlaybackState
 
+/**
+ * Persistent bottom playback bar shown across library screens.
+ *
+ * **Battery & Recomposition Optimizations**:
+ * - Isolates high-frequency playback position collection inside [MiniPlayerProgressBar] so the
+ *   mini-player row, buttons, and album art never recompose during playback ticks.
+ * - Renders static crisp 46dp album artwork (`isRotatingVinyl = false`) so continuous 60fps
+ *   vinyl rotation runs exclusively on the expanded [NowPlayingModalSheet].
+ */
 @Composable
 fun PersistentMiniPlayer(
     playbackState: PlaybackState,
+    positionMsFlow: StateFlow<Long>,
     onExpandClick: () -> Unit,
     onPlayPauseClick: () -> Unit,
     onNextClick: () -> Unit,
@@ -60,14 +69,10 @@ fun PersistentMiniPlayer(
         tonalElevation = 8.dp
     ) {
         Column {
-            // Thin progress indicator along the top of the mini-player
-            LinearProgressIndicator(
-                progress = { playbackState.progress },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(3.dp),
-                color = MaterialTheme.colorScheme.primary,
-                trackColor = MaterialTheme.colorScheme.surfaceVariant
+            // Isolated progress indicator — only this 3dp bar recomposes on position ticks
+            MiniPlayerProgressBar(
+                positionMsFlow = positionMsFlow,
+                durationMs = playbackState.durationMs
             )
 
             Row(
@@ -76,21 +81,18 @@ fun PersistentMiniPlayer(
                     .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // Spinning vinyl album art
+                // Static compact artwork (60fps spinning vinyl reserved for fullscreen Now Playing)
                 AlbumArtwork(
                     track = track,
                     size = 46.dp,
                     shapeRadius = 10.dp,
-                    isRotatingVinyl = playbackState.isPlaying,
-                    isPlaying = playbackState.isPlaying
+                    isRotatingVinyl = false,
+                    isPlaying = false
                 )
 
                 Spacer(modifier = Modifier.width(12.dp))
 
-                // Title & Artist + Preload badge
-                Column(
-                    modifier = Modifier.weight(1f)
-                ) {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = track.title,
                         style = MaterialTheme.typography.titleSmall,
@@ -100,21 +102,17 @@ fun PersistentMiniPlayer(
                         overflow = TextOverflow.Ellipsis
                     )
                     Spacer(modifier = Modifier.height(2.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = track.artist,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false)
-                        )
-                    }
+                    Text(
+                        text = track.artist,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
 
                 Spacer(modifier = Modifier.width(8.dp))
 
-                // Play / Pause button
                 IconButton(
                     onClick = onPlayPauseClick,
                     modifier = Modifier
@@ -134,7 +132,6 @@ fun PersistentMiniPlayer(
 
                 Spacer(modifier = Modifier.width(4.dp))
 
-                // Next Track Button
                 IconButton(
                     onClick = onNextClick,
                     modifier = Modifier
@@ -152,4 +149,24 @@ fun PersistentMiniPlayer(
             }
         }
     }
+}
+
+@Composable
+private fun MiniPlayerProgressBar(
+    positionMsFlow: StateFlow<Long>,
+    durationMs: Long
+) {
+    val positionMs by positionMsFlow.collectAsState()
+    val progress = if (durationMs > 0L) {
+        (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+    } else 0f
+
+    LinearProgressIndicator(
+        progress = { progress },
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(3.dp),
+        color = MaterialTheme.colorScheme.primary,
+        trackColor = MaterialTheme.colorScheme.surfaceVariant
+    )
 }

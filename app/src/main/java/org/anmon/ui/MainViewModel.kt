@@ -30,6 +30,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         get() = org.anmon.playback.PlaybackManagerProvider.get(getApplication())
 
     val playbackState: StateFlow<PlaybackState> = org.anmon.playback.PlaybackManagerProvider.playbackState
+    val playbackPositionMs: StateFlow<Long> = org.anmon.playback.PlaybackManagerProvider.playbackPositionMs
 
     init {
         org.anmon.playback.PlaybackManagerProvider.get(application)
@@ -46,9 +47,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _currentTheme = MutableStateFlow(loadSavedTheme())
     val currentTheme: StateFlow<AppTheme> = _currentTheme.asStateFlow()
-
-    val isDarkMode: StateFlow<Boolean> = _currentTheme.map { it.isDark }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, true)
 
     private val _isNowPlayingExpanded = MutableStateFlow(false)
     val isNowPlayingExpanded: StateFlow<Boolean> = _isNowPlayingExpanded.asStateFlow()
@@ -110,8 +108,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         themePrefs.edit().putString(KEY_SAVED_THEME, nextTheme.id).apply()
         _snackbarMessage.value = "Theme: ${nextTheme.displayName}"
     }
-
-    fun toggleTheme() = cycleTheme()
 
     companion object {
         private const val KEY_SAVED_THEME = "selected_app_theme"

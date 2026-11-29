@@ -1,6 +1,6 @@
 package org.anmon.ui.components
 
-import android.graphics.BitmapFactory
+import android.graphics.Bitmap
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -13,14 +13,12 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -38,6 +36,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
@@ -47,7 +46,7 @@ import org.anmon.data.ArtworkCache
 import org.anmon.model.Track
 import kotlin.math.absoluteValue
 
-// Color palettes for procedural album artwork
+// Color palettes for procedural album artwork when no embedded APIC image exists
 private val AlbumGradients = listOf(
     listOf(Color(0xFF8B5CF6), Color(0xFF6366F1), Color(0xFF3B82F6)),
     listOf(Color(0xFFEC4899), Color(0xFF8B5CF6), Color(0xFF4F46E5)),
@@ -59,6 +58,13 @@ private val AlbumGradients = listOf(
     listOf(Color(0xFF14B8A6), Color(0xFF0EA5E9), Color(0xFF6366F1))
 )
 
+/**
+ * Displays embedded album artwork for [track] (downsampled off the UI thread via [ArtworkCache])
+ * or a deterministic procedural vinyl gradient cover when no embedded picture exists.
+ *
+ * Continuous 60fps rotation runs only when both [isRotatingVinyl] and [isPlaying] are true
+ * (used exclusively on the expanded fullscreen Now Playing view to conserve UI battery).
+ */
 @Composable
 fun AlbumArtwork(
     track: Track?,
@@ -69,13 +75,29 @@ fun AlbumArtwork(
     isPlaying: Boolean = false
 ) {
     val context = LocalContext.current
-    var artworkBytes by remember(track?.id, track?.uri) { mutableStateOf<ByteArray?>(null) }
+    val bucket = if (size >= 120.dp) ArtworkCache.SizeBucket.LARGE else ArtworkCache.SizeBucket.THUMB
+    val artKey = remember(track?.albumId, track?.album, track?.artist, track?.folderPath, track?.id, bucket) {
+        track?.let { "${bucket.name}_${ArtworkCache.buildAlbumArtKey(it)}" }
+    }
 
-    LaunchedEffect(track?.id, track?.uri) {
+    // Check synchronous RAM cache first to prevent flashing placeholder art during list scrolls
+    var decodedBitmap by remember(artKey) {
+        mutableStateOf<Bitmap?>(track?.let { ArtworkCache.getCachedBitmap(it, bucket) })
+    }
+
+    LaunchedEffect(artKey) {
         if (track != null && track.hasEmbeddedArtwork) {
-            artworkBytes = ArtworkCache.getArtworkBytes(context, track)
+            if (decodedBitmap == null) {
+                decodedBitmap = try {
+                    ArtworkCache.getArtworkBitmap(context, track, bucket)
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    null
+                }
+            }
         } else {
-            artworkBytes = null
+            decodedBitmap = null
         }
     }
 
@@ -102,26 +124,21 @@ fun AlbumArtwork(
             .rotate(rotation),
         contentAlignment = Alignment.Center
     ) {
-        if (artworkBytes != null) {
-            val bitmap = remember(artworkBytes) {
-                artworkBytes?.let {
-                    try {
-                        BitmapFactory.decodeByteArray(it, 0, it.size)?.asImageBitmap()
-                    } catch (_: Exception) {
-                        null
-                    }
-                }
+        val imageBitmap = remember(decodedBitmap) {
+            try {
+                decodedBitmap?.takeIf { !it.isRecycled }?.asImageBitmap()
+            } catch (_: Throwable) {
+                null
             }
+        }
 
-            if (bitmap != null) {
-                Image(
-                    bitmap = bitmap,
-                    contentDescription = "Album art for ${track?.album}",
-                    modifier = Modifier.fillMaxSize()
-                )
-            } else {
-                ProceduralCoverArt(track = track, size = size, isVinyl = isRotatingVinyl)
-            }
+        if (imageBitmap != null) {
+            Image(
+                bitmap = imageBitmap,
+                contentDescription = "Album art for ${track?.album}",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
         } else {
             ProceduralCoverArt(track = track, size = size, isVinyl = isRotatingVinyl)
         }
@@ -139,6 +156,9 @@ fun AlbumArtwork(
     }
 }
 
+/**
+ * Deterministic gradient + concentric vinyl-groove artwork rendered when no embedded cover exists.
+ */
 @Composable
 fun ProceduralCoverArt(
     track: Track?,
@@ -165,7 +185,6 @@ fun ProceduralCoverArt(
             val canvasHeight = this.size.height
             val center = Offset(canvasWidth / 2f, canvasHeight / 2f)
 
-            // Draw concentric vinyl grooves
             val grooveCount = if (isVinyl) 6 else 3
             for (i in 1..grooveCount) {
                 val radius = (canvasWidth / 2f) * (0.35f + (i * 0.1f))
