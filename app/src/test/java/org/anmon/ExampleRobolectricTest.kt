@@ -158,24 +158,25 @@ class ExampleRobolectricTest {
   @Test
   fun `theme cycling updates current theme and remembers preference when re-created`() {
     val application = ApplicationProvider.getApplicationContext<android.app.Application>()
+    application.getSharedPreferences("aura_theme_prefs", Context.MODE_PRIVATE).edit().clear().commit()
     val vm1 = MainViewModel(application)
 
     val initialTheme = vm1.currentTheme.value
-    assertEquals(AppTheme.OBSIDIAN_PURPLE, initialTheme)
+    assertEquals(AppTheme.EMERALD_BLACK, initialTheme)
+    assertEquals("Green & Black", initialTheme.displayName)
 
     // Cycle themes
     vm1.cycleTheme()
     val secondTheme = vm1.currentTheme.value
-    assertEquals(AppTheme.CLEAN_LIGHT, secondTheme)
+    assertEquals(AppTheme.ORANGE_BLACK, secondTheme)
 
     vm1.cycleTheme()
     val thirdTheme = vm1.currentTheme.value
-    assertEquals(AppTheme.EMERALD_BLACK, thirdTheme)
-    assertEquals("Green & Black", thirdTheme.displayName)
+    assertEquals(AppTheme.PINK_BLUE, thirdTheme)
 
     // Create a new ViewModel instance to simulate restarting the app
     val vm2 = MainViewModel(application)
-    assertEquals(AppTheme.EMERALD_BLACK, vm2.currentTheme.value)
+    assertEquals(AppTheme.PINK_BLUE, vm2.currentTheme.value)
   }
 
   @Test

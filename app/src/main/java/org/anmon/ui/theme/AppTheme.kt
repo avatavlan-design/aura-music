@@ -67,8 +67,10 @@ enum class AppTheme(
     );
 
     companion object {
+        val DEFAULT: AppTheme = EMERALD_BLACK
+
         fun fromId(id: String?): AppTheme {
-            return values().firstOrNull { it.id == id || it.name == id } ?: OBSIDIAN_PURPLE
+            return values().firstOrNull { it.id == id || it.name == id } ?: DEFAULT
         }
     }
 }

@@ -182,7 +182,7 @@ fun getColorSchemeForTheme(theme: AppTheme): ColorScheme {
 
 @Composable
 fun AuraMusicTheme(
-    theme: AppTheme = AppTheme.OBSIDIAN_PURPLE,
+    theme: AppTheme = AppTheme.DEFAULT,
     content: @Composable () -> Unit
 ) {
     val colorScheme = getColorSchemeForTheme(theme)
@@ -199,6 +199,6 @@ fun AuraMusicTheme(
     darkTheme: Boolean = true,
     content: @Composable () -> Unit
 ) {
-    val theme = if (darkTheme) AppTheme.OBSIDIAN_PURPLE else AppTheme.CLEAN_LIGHT
+    val theme = if (darkTheme) AppTheme.DEFAULT else AppTheme.CLEAN_LIGHT
     AuraMusicTheme(theme = theme, content = content)
 }
